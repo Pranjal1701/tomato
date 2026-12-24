@@ -1,0 +1,74 @@
+services:
+  - type: web
+    name: tomato-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerCommand: sh -c "npx prisma migrate deploy && node dist/server.js"
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3000
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-postgres
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: tomato-redis
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PAYMENT_WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: ENABLE_EVAL_ENDPOINTS
+        value: "true"
+      - key: AI_PROVIDER
+        value: fallback
+      - key: CORS_ORIGIN
+        value: "*"
+      - key: RATE_LIMIT_MAX_REQUESTS
+        value: "10000"
+
+  - type: worker
+    name: tomato-worker
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerCommand: node dist/worker.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-postgres
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: tomato-redis
+          property: connectionString
+      - key: JWT_SECRET
+        fromService:
+          type: web
+          name: tomato-api
+          envVarKey: JWT_SECRET
+      - key: PAYMENT_WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: DISPATCH_WORKER_CONCURRENCY
+        value: "10"
+
+  - type: redis
+    name: tomato-redis
+    plan: free
+    maxmemoryPolicy: noeviction
+    ipAllowList: []
+
+databases:
+  - name: tomato-postgres
+    plan: free
+    databaseName: tomato
+    user: tomato
