@@ -56,6 +56,7 @@ const envSchema = z.object({
   IDEMPOTENCY_CLEANUP_INTERVAL_MS: z.coerce.number().int().positive().default(300000),
 
   ENABLE_EVAL_ENDPOINTS: boolString,
+  RUN_EMBEDDED_WORKER: boolString,
 });
 
 const WEAK_JWT_SECRETS = new Set([
