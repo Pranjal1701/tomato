@@ -312,6 +312,19 @@ export const openApiSpec = {
         },
       },
     },
+    '/api/dispatch/surge': {
+      get: {
+        summary: 'Get live surge metrics and effective dispatch radius',
+        tags: ['Dispatch'],
+        parameters: [
+          { name: 'lat', in: 'query', required: false, schema: { type: 'number', example: 28.6139 } },
+          { name: 'lng', in: 'query', required: false, schema: { type: 'number', example: 77.209 } },
+        ],
+        responses: {
+          '200': { description: 'Demand/supply ratio, surge level, multiplier, and effective radius' },
+        },
+      },
+    },
     '/api/eval/actors': {
       post: {
         summary: 'Create evaluation actors (enabled only when ENABLE_EVAL_ENDPOINTS=true)',

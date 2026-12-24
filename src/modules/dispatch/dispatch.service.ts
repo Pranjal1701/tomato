@@ -8,6 +8,8 @@ import { AuthUser } from '../../common/types';
 import { riderLocationService } from '../riders/riders.location.service';
 import { publishTrackingEvent } from '../tracking/tracking.events';
 import { enqueueOfferExpiry, enqueueOrderDispatch } from './dispatch.queue';
+import { evaluateBatchCompatibility } from './batching';
+import { calculateSurgeMetrics, SurgeMetrics } from './surge';
 import { AcceptOfferResult, DispatchOrderResult, ExpireOfferResult } from './dispatch.types';
 
 /**
@@ -96,9 +98,15 @@ export class DispatchService {
     // Riders who already rejected/expired an offer for this order are deprioritized first.
     const previouslyOfferedRiderIds = new Set(order.offers.map((o) => o.riderId));
 
-    // Discover nearby online riders via Redis GEO (initial radius, then expanded max radius).
-    const radii = [env.DISPATCH_SEARCH_RADIUS_KM];
-    if (env.DISPATCH_MAX_SEARCH_RADIUS_KM > env.DISPATCH_SEARCH_RADIUS_KM) {
+    // Compute live surge metrics so search radius widens automatically during demand spikes.
+    const surge = await this.getSurgeStatus({
+      lat: order.restaurant.lat,
+      lng: order.restaurant.lng,
+    });
+
+    // Discover nearby online riders via Redis GEO (surge-expanded initial radius, then max radius).
+    const radii = [surge.effectiveSearchRadiusKm];
+    if (env.DISPATCH_MAX_SEARCH_RADIUS_KM > surge.effectiveSearchRadiusKm) {
       radii.push(env.DISPATCH_MAX_SEARCH_RADIUS_KM);
     }
 
@@ -133,8 +141,17 @@ export class DispatchService {
       return { outcome: 'NO_RIDERS_AVAILABLE', orderId };
     }
 
-    // 2. Walk candidates sorted by distance and try to atomically create an offer in PostgreSQL.
-    for (const candidate of candidates) {
+    // 2. Route batching: prioritize nearby riders already carrying 1 order on a matching corridor
+    //    (still enforcing capacity & row locks inside PostgreSQL via tryCreateOfferForCandidate).
+    const orderedCandidates = env.ENABLE_BATCH_DISPATCH
+      ? await this.prioritizeBatchCandidates(candidates, {
+          restaurantLocation: { lat: order.restaurant.lat, lng: order.restaurant.lng },
+          deliveryLocation: { lat: order.deliveryLat, lng: order.deliveryLng },
+        })
+      : candidates;
+
+    // 3. Walk prioritized candidates and try to atomically create an offer in PostgreSQL.
+    for (const candidate of orderedCandidates) {
       const created = await this.tryCreateOfferForCandidate(
         orderId,
         candidate.riderId,
@@ -151,6 +168,9 @@ export class DispatchService {
             riderId: candidate.riderId,
             distanceKm: candidate.distanceKm,
             attempt,
+            surgeLevel: surge.level,
+            surgeMultiplier: surge.surgeMultiplier,
+            effectiveSearchRadiusKm: surge.effectiveSearchRadiusKm,
           },
           'Created delivery offer for nearest eligible rider',
         );
@@ -698,6 +718,104 @@ export class DispatchService {
         return existing !== null;
       },
     );
+  }
+
+  /**
+   * Computes live surge metrics from unassigned READY orders vs. nearby online riders.
+   */
+  async getSurgeStatus(center: { lat: number; lng: number }): Promise<SurgeMetrics> {
+    const [pendingReadyOrders, nearbyRiders] = await Promise.all([
+      prisma.order.count({
+        where: {
+          status: 'READY',
+          assignedRiderId: null,
+        },
+      }),
+      riderLocationService.findNearbyOnlineRiders(center, env.DISPATCH_SEARCH_RADIUS_KM, {
+        limit: 500,
+      }),
+    ]);
+
+    return calculateSurgeMetrics({
+      pendingReadyOrders,
+      availableOnlineRiders: nearbyRiders.length,
+      baseSearchRadiusKm: env.DISPATCH_SEARCH_RADIUS_KM,
+      maxSearchRadiusKm: env.DISPATCH_MAX_SEARCH_RADIUS_KM,
+    });
+  }
+
+  /**
+   * Prioritizes online riders who currently carry exactly 1 active order on a compatible
+   * pickup/dropoff corridor (and still have spare capacity) ahead of unbatched riders,
+   * while keeping all distance-sorted fallback riders afterward.
+   */
+  private async prioritizeBatchCandidates<
+    T extends { riderId: string; distanceKm: number },
+  >(
+    candidates: T[],
+    newOrder: {
+      restaurantLocation: { lat: number; lng: number };
+      deliveryLocation: { lat: number; lng: number };
+    },
+  ): Promise<T[]> {
+    if (candidates.length === 0) return candidates;
+
+    const riderIds = candidates.map((c) => c.riderId);
+    const activeAssignments = await prisma.deliveryAssignment.findMany({
+      where: {
+        riderId: { in: riderIds },
+        status: 'ACTIVE',
+      },
+      include: {
+        rider: { select: { capacity: true } },
+        order: {
+          select: {
+            deliveryLat: true,
+            deliveryLng: true,
+            restaurant: { select: { lat: true, lng: true } },
+          },
+        },
+      },
+    });
+
+    const byRider = new Map<string, typeof activeAssignments>();
+    for (const a of activeAssignments) {
+      const list = byRider.get(a.riderId) ?? [];
+      list.push(a);
+      byRider.set(a.riderId, list);
+    }
+
+    const batched: Array<{ candidate: T; corridorScore: number }> = [];
+    const standard: T[] = [];
+
+    for (const candidate of candidates) {
+      const assignments = byRider.get(candidate.riderId);
+      if (assignments && assignments.length === 1 && assignments[0].rider.capacity >= 2) {
+        const compat = evaluateBatchCompatibility({
+          existingOrder: {
+            restaurantLocation: {
+              lat: assignments[0].order.restaurant.lat,
+              lng: assignments[0].order.restaurant.lng,
+            },
+            deliveryLocation: {
+              lat: assignments[0].order.deliveryLat,
+              lng: assignments[0].order.deliveryLng,
+            },
+          },
+          newOrder,
+          maxPickupDistanceKm: env.DISPATCH_BATCH_MAX_PICKUP_KM,
+          maxDropoffDistanceKm: env.DISPATCH_BATCH_MAX_DROPOFF_KM,
+        });
+        if (compat.eligible) {
+          batched.push({ candidate, corridorScore: compat.corridorScore });
+          continue;
+        }
+      }
+      standard.push(candidate);
+    }
+
+    batched.sort((a, b) => a.corridorScore - b.corridorScore);
+    return [...batched.map((b) => b.candidate), ...standard];
   }
 }
 

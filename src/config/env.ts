@@ -32,6 +32,12 @@ const envSchema = z.object({
   DISPATCH_OFFER_TTL_SECONDS: z.coerce.number().int().positive().default(30),
   DISPATCH_WORKER_CONCURRENCY: z.coerce.number().int().positive().default(10),
   DISPATCH_MAX_ATTEMPTS: z.coerce.number().int().positive().default(20),
+  DISPATCH_BATCH_MAX_PICKUP_KM: z.coerce.number().positive().default(2),
+  DISPATCH_BATCH_MAX_DROPOFF_KM: z.coerce.number().positive().default(3),
+  ENABLE_BATCH_DISPATCH: z
+    .string()
+    .optional()
+    .transform((val) => val !== 'false' && val !== '0'),
   RIDER_DEFAULT_SPEED_KMPH: z.coerce.number().positive().default(25),
   DISPATCH_PICKUP_OVERHEAD_MINUTES: z.coerce.number().nonnegative().default(5),
 

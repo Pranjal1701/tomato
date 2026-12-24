@@ -426,4 +426,122 @@ describe('Hostile Production-Readiness Audit (Live PostgreSQL + Redis)', () => {
     });
     expect(remaining).toEqual([{ key: 'active-key-1' }]);
   });
+
+  test('BONUS: batches a matching-corridor second order onto a rider with spare capacity and exposes live surge status', async () => {
+    const actors = await request(app).post('/api/eval/actors').send({
+      riders: 2,
+      restaurants: 1,
+      customers: 3,
+      near: { lat: 28.6139, lng: 77.209 },
+      rider_capacity: 2,
+    });
+    const [riderA, riderB] = actors.body.riders;
+    const rest = actors.body.restaurants[0];
+    const [cust1, cust2, cust3] = actors.body.customers;
+
+    // RiderA slightly farther than RiderB, both online near restaurant
+    await request(app)
+      .post(`/api/riders/${riderA.id}/location`)
+      .set('Authorization', `Bearer ${riderA.token}`)
+      .send({ lat: 28.616, lng: 77.211 });
+    await request(app)
+      .post(`/api/riders/${riderB.id}/location`)
+      .set('Authorization', `Bearer ${riderB.token}`)
+      .send({ lat: 28.614, lng: 77.209 });
+
+    // RiderA already carries Order 1 heading to (28.63, 77.22)
+    const order1 = await prisma.order.create({
+      data: {
+        customerId: cust1.id,
+        restaurantId: rest.id,
+        assignedRiderId: riderA.id,
+        status: 'PICKED_UP',
+        paymentStatus: 'SUCCEEDED',
+        dispatchStatus: 'ASSIGNED',
+        subtotal: 100,
+        deliveryFee: 0,
+        total: 100,
+        deliveryAddress: 'Corridor Dest 1',
+        deliveryLat: 28.63,
+        deliveryLng: 77.22,
+      },
+    });
+    await prisma.deliveryAssignment.create({
+      data: { orderId: order1.id, riderId: riderA.id, status: 'ACTIVE' },
+    });
+
+    // Order 2 goes to nearly the same destination (should batch to RiderA!)
+    const order2 = await prisma.order.create({
+      data: {
+        customerId: cust2.id,
+        restaurantId: rest.id,
+        status: 'READY',
+        paymentStatus: 'SUCCEEDED',
+        dispatchStatus: 'QUEUED',
+        subtotal: 100,
+        deliveryFee: 0,
+        total: 100,
+        deliveryAddress: 'Corridor Dest 2',
+        deliveryLat: 28.631,
+        deliveryLng: 77.221,
+        readyAt: new Date(),
+      },
+    });
+
+    // Order 3 goes far away (should go to idle RiderB, not batched onto RiderA)
+    const order3 = await prisma.order.create({
+      data: {
+        customerId: cust3.id,
+        restaurantId: rest.id,
+        status: 'READY',
+        paymentStatus: 'SUCCEEDED',
+        dispatchStatus: 'QUEUED',
+        subtotal: 100,
+        deliveryFee: 0,
+        total: 100,
+        deliveryAddress: 'Opposite Side Dest',
+        deliveryLat: 28.72,
+        deliveryLng: 77.31,
+        readyAt: new Date(),
+      },
+    });
+
+    const offer2 = await dispatchService.dispatchOrder(order2.id, 1);
+    expect(offer2.outcome).toBe('OFFER_CREATED');
+    expect(offer2.riderId).toBe(riderA.id);
+
+    const offer3 = await dispatchService.dispatchOrder(order3.id, 1);
+    expect(offer3.outcome).toBe('OFFER_CREATED');
+    expect(offer3.riderId).toBe(riderB.id);
+
+    // Check live GET /api/dispatch/surge reflects 2 READY orders / 2 online riders (ratio = 1.0 -> NORMAL)
+    const surgeNormal = await request(app).get('/api/dispatch/surge?lat=28.6139&lng=77.209');
+    expect(surgeNormal.status).toBe(200);
+    expect(surgeNormal.body.level).toBe('NORMAL');
+    expect(surgeNormal.body.pendingReadyOrders).toBe(2);
+
+    // Add 6 more unassigned READY orders -> 8 / 2 = 4.0 -> CRITICAL (2.0x multiplier)
+    await prisma.order.createMany({
+      data: Array.from({ length: 6 }, (_, i) => ({
+        customerId: cust1.id,
+        restaurantId: rest.id,
+        status: 'READY' as const,
+        paymentStatus: 'SUCCEEDED' as const,
+        dispatchStatus: 'QUEUED' as const,
+        subtotal: 100,
+        deliveryFee: 0,
+        total: 100,
+        deliveryAddress: `Surge Order ${i}`,
+        deliveryLat: 28.62,
+        deliveryLng: 77.21,
+        readyAt: new Date(),
+      })),
+    });
+
+    const surgeCritical = await request(app).get('/api/dispatch/surge?lat=28.6139&lng=77.209');
+    expect(surgeCritical.status).toBe(200);
+    expect(surgeCritical.body.level).toBe('CRITICAL');
+    expect(surgeCritical.body.surgeMultiplier).toBe(2);
+    expect(surgeCritical.body.effectiveSearchRadiusKm).toBeGreaterThan(5);
+  });
 });

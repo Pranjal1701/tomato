@@ -16,6 +16,7 @@ import ridersRoutes from './modules/riders/riders.routes';
 import paymentsRoutes from './modules/payments/payments.routes';
 import supportRoutes from './modules/support/support.routes';
 import evalRoutes from './modules/eval/eval.routes';
+import dispatchRoutes from './modules/dispatch/dispatch.routes';
 import { openApiSpec } from './docs/openapi';
 
 export function createApp() {
@@ -98,6 +99,7 @@ export function createApp() {
   app.use('/api/riders', ridersRoutes);
   app.use('/api/payments', paymentsRoutes);
   app.use('/api/support', supportRoutes);
+  app.use('/api/dispatch', dispatchRoutes);
 
   if (env.ENABLE_EVAL_ENDPOINTS) {
     app.use('/api/eval', evalRoutes);

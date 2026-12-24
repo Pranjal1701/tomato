@@ -140,6 +140,9 @@ See [`.env.example`](.env.example) for the complete list:
 | `DISPATCH_OFFER_TTL_SECONDS` | `30` | Offer acceptance timeout |
 | `DISPATCH_WORKER_CONCURRENCY` | `10` | Parallel BullMQ jobs per worker |
 | `DISPATCH_MAX_ATTEMPTS` | `20` | Max retry attempts when no rider is available |
+| `ENABLE_BATCH_DISPATCH` | `true` | Prioritizes pairing compatible 2nd orders on matching corridors |
+| `DISPATCH_BATCH_MAX_PICKUP_KM` | `2` | Max pickup distance between batched orders |
+| `DISPATCH_BATCH_MAX_DROPOFF_KM` | `3` | Max dropoff distance between batched orders |
 | `IDEMPOTENCY_RETENTION_HOURS` | `24` | Retention period for `IdempotencyRecord` entries before cleanup |
 | `IDEMPOTENCY_CLEANUP_INTERVAL_MS` | `300000` | Worker interval (ms) for purging expired idempotency records |
 | `AI_PROVIDER` | `fallback` | `fallback`, `openai`, or `gemini` |
@@ -170,6 +173,7 @@ Swagger UI is available at **`/docs`** and the raw OpenAPI JSON at **`/docs.json
 ### Additional Supporting Endpoints
 
 - `GET /health` — PostgreSQL & Redis readiness check
+- `GET /api/dispatch/surge?lat=<lat>&lng=<lng>` — Live demand/supply ratio, surge level (`NORMAL` / `MODERATE` / `HIGH` / `CRITICAL`), multiplier, and effective dispatch search radius
 - `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`
 - `GET /api/restaurants`, `GET /api/restaurants/:id`, `PATCH /api/restaurants/:id`, `POST /api/restaurants/:id/items`
 - `GET /api/customers/:id`
@@ -264,6 +268,8 @@ This guarantees:
 - **Late acceptance guarantee:** Any acceptance arriving after `expires_at` transitions the offer to `EXPIRED`, creates **no** `DeliveryAssignment`, and returns HTTP `409 OFFER_EXPIRED`.
 - **Duplicate queue job / retry safety:** Initial jobs use deterministic BullMQ `jobId` (`dispatch-${orderId}-attempt-${attempt}`), and every worker execution checks existing `ACTIVE` assignments and active `PENDING` offers under the `orders` row lock before creating an offer.
 - **In-flight pending-offer load balancing:** `tryCreateOfferForCandidate` checks `activeCount + pendingOfferCount < rider.capacity` under `riders FOR UPDATE`, preventing burst traffic from flooding the nearest riders while idle riders wait.
+- **Route batching (`src/modules/dispatch/batching.ts`):** When `ENABLE_BATCH_DISPATCH=true`, `dispatchOrder` prioritizes online riders carrying exactly 1 active order with spare capacity whose existing pickup/dropoff corridor falls within `DISPATCH_BATCH_MAX_PICKUP_KM` (`2 km`) and `DISPATCH_BATCH_MAX_DROPOFF_KM` (`3 km`), while preserving full `Order → Rider` row locking and capacity checks.
+- **Surge-aware assignment (`src/modules/dispatch/surge.ts`):** Evaluates unassigned `READY` orders vs. online nearby riders (`NORMAL` ≤ 1.0 → `1.0x`, `MODERATE` ≤ 2.0 → `1.25x` / +2km, `HIGH` ≤ 3.5 → `1.5x` / +5km, `CRITICAL` > 3.5 → `2.0x` / +8km), automatically expanding the search radius capped at `DISPATCH_MAX_SEARCH_RADIUS_KM`. Exposed live at `GET /api/dispatch/surge`.
 - **Redis active-order cache recovery:** `dispatchService.reconcileActiveOrderCache()` runs on API startup, worker startup, and every 5-second worker recovery sweep. PostgreSQL `delivery_assignments (status = 'ACTIVE')` is the source of truth: missing IDs are restored via `SADD`, and extra Redis members are removed only after double-checking PostgreSQL so in-flight commits are never dropped.
 - **Idempotency retention & cleanup:** `IdempotencyRecord` rows expire after `IDEMPOTENCY_RETENTION_HOURS` (default `24h`). The worker periodically purges only expired records in bounded indexed batches (`prisma.idempotencyRecord.findMany` + `deleteMany` using `expires_at` index). Unexpired active records are never deleted.
 
