@@ -4,7 +4,6 @@ services:
     runtime: docker
     plan: free
     dockerfilePath: ./Dockerfile
-    dockerCommand: sh -c "npx prisma migrate deploy && node dist/server.js"
     healthCheckPath: /health
     envVars:
       - key: NODE_ENV
